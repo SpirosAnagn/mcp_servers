@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "fortiappsec-blocks": {
+      "type": "stdio",
+      "command": "C:\\Users\\sanagnostopoulos\\Documents\\VS projects\\Venv2\\Scripts\\python.exe",
+      "args": ["C:\\Users\\sanagnostopoulos\\Documents\\VS projects\\fortiappsec-blocks-mcp\\server.py"]
+    }
+  }
+}
