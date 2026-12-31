@@ -1,6 +1,6 @@
 ---
 name: waf-fp-triage
-description: Expert application-security triage of FortiAppSec WAF blocks. Use when asked to find, verify or explain false positives, to judge whether a block is an attack, to propose signature/syntax exceptions or WAF configuration changes, or to explain to developers why a request was blocked and how to fix it at the source.
+description: Expert application-security triage of FortiAppSec WAF blocks. Use when asked to find, verify or explain false positives, to judge whether a block is an attack, to check what a monitor-mode application would block before switching it to block mode, to propose signature/syntax/bot exceptions or WAF configuration changes, or to explain to developers why a request was blocked and how to fix it at the source.
 ---
 
 # WAF false-positive triage, as an application security specialist
@@ -14,9 +14,15 @@ Answer in the user's language. Lead with the verdict and its business impact.
 
 ## 1. Non-negotiable rules
 
-1. **No verdict without the packet.** Aggregates (`top_values`, counts, IP spread)
-   generate hypotheses; only `get_block_justification(include_packet=True)` settles
-   them. Read the matched `pattern`, the full parameter value, and the headers.
+1. **No verdict without the packet.** Aggregates (`summarize_events`, `top_values`,
+   counts, IP spread) generate hypotheses; only
+   `get_block_justification(include_packet=True)` settles them. Read `matched_pattern`,
+   the parameter value, and the headers. Without a packet, report the finding as
+   "probable", never as confirmed.
+   Bot events are the exception: their packet carries no reason (`match_info: 0`), so
+   they are judged from IPs, URLs, timing and `traffic_summary`, and usually need a
+   question to the application team ("is this integration yours?"). Say that the
+   verdict rests on that answer.
 2. **Verify where `src_ip` comes from before reasoning on it, in every app.** Do not
    assume it is spoofed and do not assume it is reliable; check it in the packet:
    - Look for proxy/CDN headers: `X-Forwarded-For`, `X-Real-IP`, `Forwarded`,
@@ -42,24 +48,64 @@ Answer in the user's language. Lead with the verdict and its business impact.
    not cover the attacked path.
 4. **Exceptions are risk acceptance.** Every proposal states what it disables, who can
    reach that input, and what still protects it.
-5. **Nothing is applied by you.** `propose_exception` drafts only. Say so.
-6. Out of scope unless asked: GEO/IP-reputation blocks ("Unauthorized GEO IP").
+5. **Nothing is applied by you.** The MCP server is read-only; the `propose_*` tools
+   draft only and the user applies every change in the console. Say so, and offer to
+   re-check the logs after the change.
+6. Out of scope unless asked: GEO/IP-reputation blocks ("Unauthorized GEO IP",
+   main_type `IP Protection`, ~85-90% of all events). `summarize_events` excludes
+   them by default.
+7. **Packets are redacted on purpose.** Cookie values, credentials and any long opaque
+   token arrive as `[REDACTED len=N]` / `[TOKEN len=N]`, with `contains --` when the
+   value holds `--`. That is enough to judge and to scope an exception (exceptions use
+   the field *name*, never the value). Do not try to work around it. If the hidden
+   value itself is needed, give the user the `msg_id` (the console's "Message ID") so
+   they can open the full packet in the FortiAppSec UI.
 
 ## 2. Workflow with the fortiappsec-blocks tools
 
-1. Overview: `top_values(key=main_type)`, then per type `key=signature_id` / `msg` /
-   `app_name`. Exclude signatures already diagnosed (`exclude_signature_ids`).
-   `list_blocks` caps at 10 000 hits: trust shares more than absolute totals.
-2. Candidates: `list_blocks` filtered by app/signature; look at URL, parameter name,
-   country, timing pattern.
-3. Evidence: `get_block_justification(log_id=_id, include_packet=True)` for at least
-   one sample per (app, signature, parameter); two or three when the verdict matters.
-   The console's "Message ID" (`msg_id`) is not the `_id`; find the log via
-   `list_blocks` by src_ip/time instead.
-4. Existing config: `get_signature_exceptions(ep_id)` before proposing anything.
-   Check `uses_template`: template exceptions affect every bound app.
-5. Draft: `propose_exception(...)` for signature exceptions; describe syntax
-   exceptions and protocol-constraint changes as GUI steps.
+**Sweep ("what is blocked / what are the false positives").**
+1. `summarize_events(region, time_range, action="Block")` returns groups per app,
+   action, main_type, signature, message and URL, with count, `distinct_ips`,
+   `top_ip_share`, countries and a `sample_log_id`. It pages by itself and goes past
+   the API's 10 000-record limit; types listed in `capped` were only sampled (raise
+   `max_events_per_type` or narrow by `app_name` / `main_types`). A full sweep takes
+   minutes: narrow it when the question allows.
+   Reading the groups: many IPs from the customers' country on one endpoint → FP
+   candidate; one IP on many parameters or many signatures → scan.
+2. Evidence: `get_block_justification(log_id=sample_log_id, include_packet=True)` for
+   at least one sample per (app, signature, element); two or three when the verdict
+   matters. Use `packet_focus` if a truncated packet does not show the element.
+   Check `action` (Block = stopped; Monitor/Alert = logged only, it reached the app).
+3. Existing config before proposing anything: `get_signature_exceptions(ep_id)`
+   (signature, syntax and Information Leakage exceptions, with counts against the
+   100-rule limit); `get_module_config(module, ep_id | template_id)` for everything
+   else. `uses_template` / `inherits_template` true means the change belongs on the
+   template and affects every bound app (`list_templates`).
+4. Draft: `propose_exception` (signature), `propose_syntax_exception` (Syntax Based
+   Detection, no signature id), `propose_bot_exception` (bot modules). Read their
+   `warnings`. Protocol-constraint and Information Leakage changes are described as
+   console steps.
+5. After the user applies a change: re-run the filter and state the time of the last
+   event, so "no events since HH:MM" is a checked fact.
+
+**Monitor-mode apps ("what would break if I switch to block").**
+`list_apps(all_pages=True, block_mode=0)` lists them. Then
+`summarize_events(action="Monitor", app_name=…)` (also check `action="Alert"`: a module
+set to alert in a block-mode app behaves the same). `list_events` pages single events.
+A disabled module logs nothing, so there is no evidence for it: `get_module_status`
+shows which modules are off or inherited.
+
+**One blocked user.** `list_blocks` / `list_events` by `src_ip`, `http_host`, time →
+`get_block_justification`. If nothing is logged, `get_period_blocked_ips(ep_id)`.
+
+**Sizing.** `traffic_summary(ep_id, dimension=ip|agent|url|method|retcode)` counts all
+traffic, not only attacks: use it to compare a blocked client with the app's total, to
+find non-browser User-Agents that need a bot exception, and to see failing paths.
+`top_values(..., action="Monitor")` for quick shares.
+
+Notes: list results carry no `main_type` (filter by it, or use `summarize_events`).
+The log `_id` is not the console's "Message ID"; `get_block_justification` returns
+both (`msg_id`).
 
 ## 3. Deciding attack vs false positive
 
@@ -115,6 +161,29 @@ For every exception state:
 - **Regex hygiene**: anchor (`^…$`), handle case variants (`^/[Ii]nvoice/json$`),
   never end with stray characters.
 
+How FortiAppSec exceptions behave (verified in this console):
+- **Signature exception**: the enabled fields are ANDed. URL "String Match" is an
+  exact match (no sub-paths); use a regex for a prefix. URL and names are limited to
+  64 characters; 100 rules per list.
+- **Syntax exception**: one rule per attack type, with URL, parameter and cookie only
+  (no host, no JSON element). A token that trips "Line Comments" today can trip
+  "Arithmetic Operation" tomorrow: cover the types actually seen and warn about the
+  rest. A cookie is sent on every path (even `/favicon.ico`): scope a cookie exception
+  by cookie name without a URL.
+- **Information Leakage** has its own exception list (signatures `08…`) and fires on
+  the *response*. First ask what the response leaks (stack trace, server banner, a 500
+  error page); often the right fix is in the application.
+- **Bot modules**: Known Bots and Threshold Based Detection have only Exception Rules
+  (match object Source IP / URI / Full URL…). ML Based, Biometrics and Bot Deception
+  also have an Exception URL list: entries must start with `/` and may not contain
+  `'`, `"`, `\` or whitespace (write `[.]` instead of `\.`). The ML "Source IP List"
+  is the sample-collection list for model building, **not an allowlist**: never put
+  exemptions there. A "Full URL" match may include the host, so `^/path` may never
+  match; prefer match object URI.
+- **Request Limits / HTTP protocol constraints** (header length, cookie count,
+  duplicate parameter names, HTTP/2 SETTINGS, redundant headers): class G, fixed by
+  raising the limit or relaxing the check, not by an exception.
+
 ## 6. Output format
 
 Group findings: confirmed FP → probable FP (no packet yet) → not FP.
@@ -126,6 +195,11 @@ For each confirmed FP:
 - **Business impact**: what the user could not do (log in, send invoices, pay a bill).
 - **Fix**: exception fields / config change / developer action, plus what it
   disables and the residual risk.
+- **Where to look**: app name and `msg_id`, so the user can open the full packet in
+  the console.
+
+State the scope of the sweep (time range, which types were sampled because of the
+cap) so the user knows what "all" means.
 
 For attacks: technique, real source (not the logged IP if spoofable), targeted
 endpoint/params, whether it is part of a known campaign, recommended block (the IP verified per rule 2,
@@ -147,5 +221,29 @@ End with a compact table of all proposed actions per app.
   flat files (class E/A); other ERPs post JSON to `/[Ii]nvoice/json`.
 - Softone ERP desktop sends crash telemetry to `/status/azservice.ashx` (class F).
 - Confluence (`wiki.prosvasis.com`) `cql` parameter is class C.
+- 283 applications, 53 in monitor mode (2026-12-31). Monitor events have action
+  `Monitor`; modules set to alert log `Alert`.
+- `62.74.139.66` is the company's own office IP (confirmed by the user).
+- OAuth/OIDC tokens trip syntax "Line Comments" because they contain `--` (class B):
+  seen on `/signin-oidc` `code`, `/connect/token` `refresh_token`, and on session /
+  access-token cookies of etransport, oncloud fintech and orexsys.
+- e-invoicing apps (`e-invoicing_gr`, `_retail-link_gr`, `_entersoft_gr`, monitor
+  mode): OData `$filter` is class C; duplicated `RememberMe` on `/Account/Login` is
+  the ASP.NET checkbox (class G); "Headless Chromium" on `/api/GetInvoice` is the
+  server-side PDF rendering of invoices, not a crawler.
+- SendGrid event webhooks (`/notificationsapi/Webhooks/SendgridEvents`) carry the
+  recipient's User-Agent as JSON data (`useragent`) → class A.
+- Inbound-email webhooks of smartcv (`/upload-handler-mailbox`,
+  `/inbound-email-handler`, `Go-http-client`) carry e-mail bodies and attachments
+  → class D.
+- `my.etransport.gr`: the app's own Azure Container App front end calls its API
+  through the WAF (header `x-ms-containerapp-name`), and Azure Event Grid posts to
+  `/api/EventGrid/webhook`; both look like bots to ML Based Bot Detection.
+- Desktop/ERP clients that cannot solve a browser challenge: Atlantis
+  `/liveshow/httplive.exe/auth`, Softone `/s1services` integrations, ERP logins on
+  `einvoiceapi.impact.gr/Authentication/Login`.
+- Invoice links (`/p/<VAT>/<hash>/<id>`, `/v/…`) on the Elise apps are fetched by
+  Googlebot and link-preview bots (class I); links ending in `…` were truncated when
+  copied (class H).
 - Never paste API keys, secrets, tokens or customer personal data from packets into
   artifacts or summaries; quote only the fragment that proves the point.
